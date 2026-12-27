@@ -13,48 +13,66 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { config, dataPath } from './config.mjs';
+import { readState, writeState } from './supabase.mjs';
 
 const DB_FILE = dataPath('db.json');
 let db = { docs: {}, accounts: {}, sessions: {}, files: {} };
-let saveTimer = null;
+let revision = 0;
+let dirty = false;
+let available = false;
+let cloudMode = false;
 
+// O importador original ainda pode trabalhar com arquivo local; a aplicação
+// hospedada chama loadCloud() explicitamente e nunca usa esse modo como fallback.
 function ensureDir() {
   fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
 }
-
 export function load() {
+  if (cloudMode) throw new Error('Use loadCloud no servidor.');
   ensureDir();
-  if (fs.existsSync(DB_FILE)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-      db = {
-        docs: parsed.docs || {},
-        accounts: parsed.accounts || {},
-        sessions: parsed.sessions || {},
-        files: parsed.files || {},
-      };
-    } catch (e) {
-      console.error('[store] falha ao ler db.json, iniciando vazio:', e.message);
-    }
-  }
+  if (fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
   return db;
 }
-
+export async function loadCloud() {
+  cloudMode = true;
+  available = false;
+  const row = await readState();
+  for (const k of ['docs', 'accounts', 'sessions', 'files']) {
+    if (!row.state[k] || typeof row.state[k] !== 'object' || Array.isArray(row.state[k])) {
+      throw new Error('Estado remoto inválido: ' + k);
+    }
+  }
+  db = row.state;
+  revision = row.revision;
+  dirty = false;
+  available = true;
+  return db;
+}
+export function isAvailable() { return available; }
 export function saveNow() {
+  if (cloudMode) return flushCloud();
   ensureDir();
   const tmp = DB_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(db));
   fs.renameSync(tmp, DB_FILE);
 }
-
 export function save() {
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    try { saveNow(); } catch (e) { console.error('[store] erro ao salvar:', e.message); }
-  }, 150);
+  if (cloudMode) { dirty = true; return; }
+  saveNow();
 }
-
+export async function flushCloud() {
+  if (!available) throw new Error('Banco indisponível.');
+  if (!dirty) return;
+  try {
+    revision = await writeState(db, revision);
+    dirty = false;
+  } catch (err) {
+    // Não continuar com uma cópia desatualizada nem confirmar uma gravação falha.
+    available = false;
+    try { await loadCloud(); } catch { /* nova tentativa na próxima requisição */ }
+    throw err;
+  }
+}
 export function getDb() { return db; }
 
 /* ------------------------------------------------------------------ */
@@ -64,6 +82,7 @@ export function getDb() { return db; }
 export function normalizePath(p) {
   if (Array.isArray(p)) p = p.filter(s => s !== undefined && s !== null && s !== '').join('/');
   p = String(p == null ? '' : p).replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
+  if (p.split('/').some(part => ['__proto__', 'prototype', 'constructor'].includes(part))) throw Object.assign(new Error('caminho inválido'), {status: 400});
   return p;
 }
 
@@ -171,7 +190,7 @@ function getByDotPath(target, dotPath) {
 
 export function getDoc(p) {
   const key = normalizePath(p);
-  const rec = db.docs[key];
+  const rec = Object.hasOwn(db.docs, key) ? db.docs[key] : null;
   if (!rec) return null;
   return { id: docId(key), path: key, data: rec.data, createdAt: rec.createdAt, updatedAt: rec.updatedAt };
 }
@@ -345,7 +364,7 @@ export function findAccountByEmail(email) {
 }
 
 export function getAccount(uid) {
-  return db.accounts[uid] || null;
+  return Object.hasOwn(db.accounts, uid) ? db.accounts[uid] : null;
 }
 
 export function upsertAccount({ uid, email, displayName, photoURL, provider }) {
@@ -370,6 +389,7 @@ export function createAccount({ email, displayName, uid }) {
 }
 
 export function createSession(uid) {
+  for (const [id, session] of Object.entries(db.sessions)) if (session.expiresAt < Date.now()) delete db.sessions[id];
   const token = crypto.randomBytes(24).toString('hex');
   const now = Date.now();
   db.sessions[token] = { uid, createdAt: now, expiresAt: now + config.tokenTtlSeconds * 1000 };
@@ -378,10 +398,10 @@ export function createSession(uid) {
 }
 
 export function getSession(token) {
-  if (!token) return null;
+  if (typeof token !== 'string' || !/^[a-f0-9]{48}$/.test(token)) return null;
   const s = db.sessions[token];
   if (!s) return null;
-  if (s.expiresAt < Date.now()) { delete db.sessions[token]; save(); return null; }
+  if (s.expiresAt < Date.now()) return null;
   return s;
 }
 

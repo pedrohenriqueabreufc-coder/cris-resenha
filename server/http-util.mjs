@@ -1,12 +1,12 @@
 import { config } from './config.mjs';
 
-export async function readBody(req, limit = 64 * 1024 * 1024) {
+export async function readBody(req, limit = 12 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', c => {
       size += c.length;
-      if (size > limit) { reject(new Error('payload too large')); req.destroy(); return; }
+      if (size > limit) { reject(Object.assign(new Error('payload too large'), {status: 413})); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks)));
@@ -17,7 +17,23 @@ export async function readBody(req, limit = 64 * 1024 * 1024) {
 export async function readJson(req) {
   const buf = await readBody(req);
   if (!buf.length) return {};
-  try { return JSON.parse(buf.toString('utf8')); } catch { return {}; }
+  let value;
+  try { value = JSON.parse(buf.toString('utf8')); }
+  catch { throw Object.assign(new Error('JSON inválido'), {status: 400}); }
+  const stack = [value];
+  while (stack.length) {
+    const v = stack.pop();
+    if (v && typeof v === 'object') {
+      for (const [k, item] of Object.entries(v)) {
+        if (k.split('.').some(part => ['__proto__','constructor','prototype'].includes(part))) {
+          throw Object.assign(new Error('Campo inválido'), {status: 400});
+        }
+        if (item && typeof item === 'object') stack.push(item);
+      }
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Object.assign(new Error('JSON inválido'), {status: 400});
+  return value;
 }
 
 export function sendJson(res, status, obj) {
@@ -50,7 +66,7 @@ export function parseCookies(req) {
   for (const part of raw.split(';')) {
     const i = part.indexOf('=');
     if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch { /* cookie inválido */ }
   }
   return out;
 }
@@ -58,7 +74,7 @@ export function parseCookies(req) {
 export function setCookie(res, name, value, { maxAge = config.tokenTtlSeconds, path = '/', httpOnly = true } = {}) {
   const parts = [`${name}=${encodeURIComponent(value)}`, `Path=${path}`, `Max-Age=${maxAge}`, 'SameSite=Lax'];
   if (httpOnly) parts.push('HttpOnly');
-  if (config.publicUrl.startsWith('https://')) parts.push('Secure');
+  if (process.env.NODE_ENV !== 'test') parts.push('Secure');
   const prev = res.getHeader('Set-Cookie');
   const list = prev ? (Array.isArray(prev) ? prev : [String(prev)]) : [];
   list.push(parts.join('; '));

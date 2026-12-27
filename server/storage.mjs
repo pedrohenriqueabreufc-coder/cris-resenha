@@ -7,49 +7,35 @@
  *   GET    /v0/b/:bucket/o/:path?alt=media      (download)
  *   DELETE /v0/b/:bucket/o/:path
  */
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { config, dataPath } from './config.mjs';
+import { config } from './config.mjs';
+import { uploadObject, downloadObject, deleteObject } from './supabase.mjs';
 import { getDb, save } from './store.mjs';
 import { currentUid } from './api.mjs';
 import { readBody, sendJson, sendBuffer } from './http-util.mjs';
 
-function uploadsDir(bucket) {
-  return dataPath('uploads', bucket.replace(/[^A-Za-z0-9._-]/g, '_'));
-}
-
 function safeRel(p) {
-  const clean = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
-  const parts = clean.split('/').filter(s => s && s !== '.' && s !== '..');
-  return parts.join('/');
+  return typeof p === 'string' && p.length <= 500 && /^[a-zA-Z0-9._/-]+$/.test(p) &&
+    p.split('/').every(s => s && s !== '.' && s !== '..') ? p : '';
 }
-
-function filePath(bucket, objectPath) {
-  return path.join(uploadsDir(bucket), safeRel(objectPath));
-}
-
 function metadataFor(bucket, objectPath) {
-  const db = getDb();
-  const key = `${bucket}/${objectPath}`;
-  const rec = db.files[key];
-  const abs = filePath(bucket, objectPath);
-  if (!rec || !fs.existsSync(abs)) return null;
-  const stat = fs.statSync(abs);
+  const rec = getDb().files[bucket + '/' + objectPath];
+  if (!rec || !rec.remoteKey) return null;
   return {
-    name: objectPath,
-    bucket,
-    generation: rec.generation || '1',
-    metageneration: '1',
-    contentType: rec.contentType || 'application/octet-stream',
-    timeCreated: rec.timeCreated,
-    updated: rec.updated || rec.timeCreated,
-    storageClass: 'STANDARD',
-    size: String(stat.size),
-    md5Hash: rec.md5Hash || '',
-    downloadTokens: rec.token,
-    fullPath: objectPath,
+    name: objectPath, bucket, generation: rec.generation, metageneration: '1',
+    contentType: rec.contentType, timeCreated: rec.timeCreated, updated: rec.updated,
+    storageClass: 'STANDARD', size: String(rec.size), md5Hash: rec.md5Hash,
+    downloadTokens: rec.token, fullPath: objectPath,
   };
+}
+// Não permitir HTML/SVG no mesmo domínio do aplicativo. Confirmar a assinatura
+// real da mídia, além do MIME informado pelo cliente.
+function imageType(buf) {
+  if (buf.length >= 8 && buf.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 255 && buf[1] === 216 && buf[2] === 255) return 'image/jpeg';
+  if (buf.length >= 12 && buf.toString('ascii',0,4) === 'RIFF' && buf.toString('ascii',8,12) === 'WEBP') return 'image/webp';
+  if (buf.length >= 6 && ['GIF87a','GIF89a'].includes(buf.toString('ascii',0,6))) return 'image/gif';
+  return null;
 }
 
 function parseMultipart(buf, boundary) {
@@ -83,81 +69,68 @@ function parseMultipart(buf, boundary) {
 export async function handleStorage(req, res, url) {
   const m = /^\/v0\/b\/([^/]+)\/o(?:\/(.+))?$/.exec(url.pathname);
   if (!m) return false;
+  const uid = currentUid(req);
+  if (!uid) return sendJson(res, 401, { error: { code: 401, message: 'unauthorized' } });
   const bucket = decodeURIComponent(m[1]);
-  const objectPath = m[2] ? decodeURIComponent(m[2]) : '';
+  const objectPath = m[2] ? safeRel(decodeURIComponent(m[2])) : '';
   const method = req.method.toUpperCase();
+  if (bucket !== config.storageBucket || (m[2] && !objectPath)) {
+    return sendJson(res, 400, {error: { code:400, message:'invalid path' }});
+  }
 
-  /* -------------------------------- upload -------------------------------- */
   if (method === 'POST' && objectPath === '') {
-    if (!currentUid(req)) return sendJson(res, 401, { error: { code: 401, message: 'unauthorized' } });
-    const name = url.searchParams.get('name') || '';
-    const target = safeRel(name);
+    const target = safeRel(url.searchParams.get('name') || '');
     if (!target) return sendJson(res, 400, { error: { code: 400, message: 'name obrigatório' } });
-    const buf = await readBody(req);
+    const old = getDb().files[bucket + '/' + target];
+    if (old && old.owner !== uid) return sendJson(res, 403, { error: {code:403,message:'forbidden'} });
+    const buf = await readBody(req, 7 * 1024 * 1024);
     const contentTypeHeader = req.headers['content-type'] || '';
     let dataBuf = buf;
-    let meta = {};
     if (contentTypeHeader.startsWith('multipart/')) {
       const boundary = /boundary=(?:"([^"]+)"|([^;]+))/.exec(contentTypeHeader);
-      const b = boundary ? (boundary[1] || boundary[2]) : null;
-      if (b) {
-        const parts = parseMultipart(buf, b);
-        const jsonPart = parts.find(p => (p.headers['content-type'] || '').includes('application/json'));
-        const mediaPart = parts.find(p => p !== jsonPart);
-        if (jsonPart) {
-          try { meta = JSON.parse(jsonPart.body.toString('utf8')); } catch { meta = {}; }
-        }
-        if (mediaPart) dataBuf = mediaPart.body;
-      }
+      const b = boundary && (boundary[1] || boundary[2]);
+      if (!b) return sendJson(res,400,{error:{code:400,message:'invalid multipart'}});
+      const parts = parseMultipart(buf, b);
+      const mediaPart = parts.find(p => !(p.headers['content-type'] || '').includes('application/json'));
+      if (!mediaPart) return sendJson(res,400,{error:{code:400,message:'missing image'}});
+      dataBuf = mediaPart.body;
     }
-
-    const abs = filePath(bucket, target);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, dataBuf);
-
-    const db = getDb();
+    if (dataBuf.length > 6 * 1024 * 1024) return sendJson(res,413,{error:{code:413,message:'max 6 MB'}});
+    const contentType = imageType(dataBuf);
+    if (!contentType) return sendJson(res,415,{error:{code:415,message:'PNG, JPEG, WEBP ou GIF'}});
+    // Cada versão tem uma chave nova; só removemos a anterior após gravar o banco.
+    const remoteKey = crypto.randomUUID();
+    await uploadObject(remoteKey, dataBuf, contentType);
     const now = new Date().toISOString();
-    const token = crypto.randomUUID();
-    db.files[`${bucket}/${target}`] = {
-      contentType: meta.contentType || contentTypeHeader.split(';')[0] || 'application/octet-stream',
-      size: dataBuf.length,
+    getDb().files[bucket + '/' + target] = {
+      owner: uid, remoteKey, contentType, size: dataBuf.length,
       md5Hash: crypto.createHash('md5').update(dataBuf).digest('base64'),
-      generation: String(Date.now()),
-      timeCreated: now,
-      updated: now,
-      token,
+      generation: String(Date.now()), timeCreated: now, updated: now, token: crypto.randomUUID(),
     };
     save();
+    if (old?.remoteKey) res.afterCommit(() => deleteObject(old.remoteKey));
     return sendJson(res, 200, metadataFor(bucket, target));
   }
 
-  /* ------------------------------ metadados ------------------------------ */
-  if (method === 'GET' && url.searchParams.get('alt') === 'media') {
-    const abs = filePath(bucket, objectPath);
-    if (!fs.existsSync(abs)) return sendJson(res, 404, { error: { code: 404, message: 'Not Found' } });
-    const meta = metadataFor(bucket, objectPath) || {};
-    const data = fs.readFileSync(abs);
-    return sendBuffer(res, 200, data, meta.contentType || 'application/octet-stream', {
-      'Cache-Control': 'public, max-age=31536000, immutable',
-    });
-  }
-
-  if (method === 'GET') {
+  if (method === 'GET' && objectPath) {
+    const rec = getDb().files[bucket + '/' + objectPath];
     const meta = metadataFor(bucket, objectPath);
-    if (!meta) return sendJson(res, 404, { error: { code: 404, message: 'Not Found' } });
+    if (!meta) return sendJson(res, 404, { error: {code:404,message:'Not Found'} });
+    if (url.searchParams.get('alt') === 'media') {
+      const data = await downloadObject(rec.remoteKey);
+      return sendBuffer(res, 200, data, rec.contentType, { 'Cache-Control':'private, no-store' });
+    }
     return sendJson(res, 200, meta);
   }
 
-  /* ------------------------------- delete -------------------------------- */
-  if (method === 'DELETE') {
-    if (!currentUid(req)) return sendJson(res, 401, { error: { code: 401, message: 'unauthorized' } });
-    const abs = filePath(bucket, objectPath);
-    const db = getDb();
-    delete db.files[`${bucket}/${objectPath}`];
+  if (method === 'DELETE' && objectPath) {
+    const rec = getDb().files[bucket + '/' + objectPath];
+    if (!rec) return sendJson(res,200,{});
+    if (rec.owner !== uid) return sendJson(res,403,{error:{code:403,message:'forbidden'}});
+    delete getDb().files[bucket + '/' + objectPath];
     save();
-    if (fs.existsSync(abs)) fs.unlinkSync(abs);
-    return sendJson(res, 200, {});
+    if (rec.remoteKey) res.afterCommit(() => deleteObject(rec.remoteKey));
+    return sendJson(res,200,{});
   }
-
   return false;
 }

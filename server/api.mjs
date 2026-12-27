@@ -1,7 +1,7 @@
 /**
  * API própria usada pelo shim cliente (substitui o Firestore do Firebase).
  *
- *   POST /api/auth/login        { uid }  |  { email, displayName }
+ *   POST /api/auth/login        { email, password }
  *   POST /api/auth/logout
  *   GET  /api/auth/session
  *   GET  /api/auth/accounts
@@ -12,25 +12,26 @@
  *   POST /api/fs/add            { collection, data }
  *   POST /api/fs/delete         { path }
  *
- * Leitura (/api/fs/get|query) é pública, como no Firestore original; escrita
- * (set|update|add|delete) exige sessão — sem cookie válido responde 401.
+ * Leitura e escrita exigem uma sessão autenticada.
  */
 import {
-  getDoc, setDoc, updateDoc, deleteDoc, addDoc, queryDocs, collectionGroupDocs,
-  getAccount, upsertAccount, findAccountByEmail, createAccount,
+  getDoc, setDoc, updateDoc, deleteDoc, addDoc, queryDocs, collectionGroupDocs, normalizePath,
+  getAccount, upsertAccount,
   createSession, getSession, deleteSession, effectiveEmail,
 } from './store.mjs';
 import { config } from './config.mjs';
+import { verifyPassword } from './supabase.mjs';
 import { createIdToken, createRefreshToken } from './tokens.mjs';
 import {
-  readJson, sendJson, parseCookies, setCookie, baseUrl,
+  readJson, sendJson, parseCookies, setCookie,
 } from './http-util.mjs';
 
 export function currentAccount(req) {
   const cookies = parseCookies(req);
   const session = getSession(cookies[config.cookieName]);
   if (!session) return null;
-  return getAccount(session.uid);
+  const account = getAccount(session.uid);
+  return account && config.allowedEmails.includes(String(account.email).toLowerCase()) ? account : null;
 }
 
 export function currentUid(req) {
@@ -49,7 +50,7 @@ function tokensFor(account) {
   return {
     idToken,
     accessToken: idToken,
-    refreshToken: createRefreshToken(),
+    refreshToken: createRefreshToken(account.uid),
     expiresIn: config.tokenTtlSeconds,
     expirationTime: Date.now() + config.tokenTtlSeconds * 1000,
   };
@@ -76,6 +77,39 @@ function ensureUserDoc(account) {
   return getDoc(`users/${account.uid}`);
 }
 
+// Protege a identidade dos perfis, sem bloquear as operações colaborativas
+// de campanhas. Não constitui ACL individual de fichas: o grupo é de confiança.
+function checkUserWrite(uid, path, data) {
+  const match = /^users\/([^/]+)$/.exec(normalizePath(path));
+  if (!match) return { data, userDoc: false };
+  if (!getAccount(match[1])) return null;
+  const cleaned = { ...data };
+  for (const key of Object.keys(cleaned)) {
+    const root = key.split('.')[0];
+    if (['uid', 'email', 'tier', 'createdAt'].includes(root)) {
+      // O frontend pode enviar estes campos inalterados junto com o perfil.
+      const existing = getDoc(path)?.data?.[root];
+      if (key === root && JSON.stringify(cleaned[key]) === JSON.stringify(existing)) { delete cleaned[key]; continue; }
+      return null;
+    }
+    if (match[1] !== uid && !['campaignsId', 'notifications'].includes(root)) return null;
+  }
+  return { data: cleaned, userDoc: true };
+}
+
+// Limite adicional por e-mail para reduzir tentativas automatizadas.
+const attempts = new Map();
+function allowAttempt(email) {
+  const now = Date.now();
+  if (attempts.size >= 1000) {
+    for (const [key, value] of attempts) if (value.until <= now) attempts.delete(key);
+    if (attempts.size >= 1000 && !attempts.has(email)) return false;
+  }
+  const entry = attempts.get(email);
+  if (!entry || entry.until <= now) { attempts.set(email, { count: 1, until: now + 600000 }); return true; }
+  return ++entry.count <= 10;
+}
+
 export async function handleApi(req, res, url) {
   const pathname = url.pathname.replace(/\/+$/, '');
   const method = req.method.toUpperCase();
@@ -89,49 +123,29 @@ export async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/auth/accounts' && method === 'GET') {
-    const dbMod = await import('./store.mjs');
-    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
-    const limitParam = Number(url.searchParams.get('limit') || 0);
-    const limit = limitParam > 0 ? Math.min(Math.floor(limitParam), 500) : (q ? 50 : 30);
-    let all = Object.values(dbMod.getDb().accounts);
-    if (q) {
-      all = all.filter(a =>
-        (a.displayName || '').toLowerCase().includes(q) ||
-        (a.email || '').toLowerCase().includes(q) ||
-        String(a.uid || '').toLowerCase().includes(q));
-    }
-    // usadas por último aparecem primeiro; entre as nunca usadas, ordem alfabética
-    all.sort((a, b) => (b.lastLoginAt || 0) - (a.lastLoginAt || 0) ||
-      String(a.displayName || a.email || '').localeCompare(String(b.displayName || b.email || ''), 'pt-BR'));
-    const total = all.length;
-    const accounts = all.slice(0, limit).map(a => ({
-      uid: a.uid, email: a.email, displayName: a.displayName, photoURL: a.photoURL, provider: a.provider,
-    }));
-    return sendJson(res, 200, { accounts, total, openRegistration: config.allowOpenRegistration, google: !!config.googleClientId });
+    // Não divulgar a lista de contas e não oferecer login por UID.
+    return sendJson(res, 404, { error: 'not-found' });
   }
 
   if (pathname === '/api/auth/login' && method === 'POST') {
     const body = await readJson(req);
-    let account = null;
-    if (body.uid) {
-      account = getAccount(body.uid);
-    } else if (body.email) {
-      const email = String(body.email).trim();
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return sendJson(res, 400, { error: 'invalid-email' });
-      account = findAccountByEmail(email);
-      if (!account) {
-        if (!config.allowOpenRegistration && !config.adminEmails.includes(email.toLowerCase())) {
-          return sendJson(res, 403, { error: 'registration-closed' });
-        }
-        account = createAccount({ email, displayName: String(body.displayName || email.split('@')[0]).slice(0, 60) });
-      } else if (body.displayName) {
-        account = upsertAccount({ uid: account.uid, displayName: String(body.displayName).slice(0, 60) });
-      }
-    } else {
-      return sendJson(res, 400, { error: 'missing-identifier' });
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 254 ||
+        !password || password.length > 1024 || body.uid) {
+      return sendJson(res, 400, { error: 'invalid-credentials' });
     }
-    if (!account) return sendJson(res, 404, { error: 'account-not-found' });
-    account = upsertAccount({ uid: account.uid });
+    if (!config.allowedEmails.includes(email)) return sendJson(res, 401, {error:'invalid-credentials'});
+    if (!allowAttempt(email)) return sendJson(res, 429, { error: 'too-many-attempts' });
+    const user = await verifyPassword(email, password);
+    if (!user || !config.allowedEmails.includes(String(user.email).toLowerCase())) return sendJson(res, 401, { error: 'invalid-credentials' });
+    attempts.delete(email);
+    const old = getAccount(user.id);
+    const name = old?.displayName || String(user.user_metadata?.display_name ||
+      user.user_metadata?.full_name || user.email.split('@')[0]).slice(0, 60);
+    const account = upsertAccount({ uid: user.id, email: user.email, displayName: name, provider: 'local' });
+    // Renova a sessão ao fazer login. Senhas nunca são gravadas no estado.
+    deleteSession(parseCookies(req)[config.cookieName]);
     const token = createSession(account.uid);
     setCookie(res, config.cookieName, token);
     ensureUserDoc(account);
@@ -146,8 +160,7 @@ export async function handleApi(req, res, url) {
   }
 
   /* ------------------------------ firestore --------------------------- */
-  // Leitura é pública (como no Firestore original: ficha/homebrew públicos);
-  // escrita exige sessão — sem isso qualquer um com a URL poderia alterar o banco.
+  // Todos os documentos são reservados aos membros autenticados do grupo.
   const uid = currentUid(req);
   const needsLogin = () => {
     if (uid) return false;
@@ -156,12 +169,14 @@ export async function handleApi(req, res, url) {
   };
 
   if (pathname === '/api/fs/get' && method === 'POST') {
+    if (needsLogin()) return true;
     const body = await readJson(req);
     const doc = getDoc(body.path);
     return sendJson(res, 200, { doc });
   }
 
   if (pathname === '/api/fs/query' && method === 'POST') {
+    if (needsLogin()) return true;
     const body = await readJson(req);
     const filters = Array.isArray(body.filters) ? body.filters : [];
     const docs = body.group
@@ -175,7 +190,9 @@ export async function handleApi(req, res, url) {
     if (needsLogin()) return true;
     const body = await readJson(req);
     if (!body.path) return sendJson(res, 400, { error: 'missing-path' });
-    const doc = setDoc(body.path, body.data || {}, { merge: !!body.merge });
+    const change = checkUserWrite(uid, body.path, body.data || {});
+    if (!change) return sendJson(res, 403, { error: 'forbidden' });
+    const doc = setDoc(body.path, change.data, { merge: change.userDoc || !!body.merge });
     return sendJson(res, 200, { doc });
   }
 
@@ -183,7 +200,9 @@ export async function handleApi(req, res, url) {
     if (needsLogin()) return true;
     const body = await readJson(req);
     try {
-      const doc = updateDoc(body.path, body.data || {});
+      const change = checkUserWrite(uid, body.path, body.data || {});
+      if (!change) return sendJson(res, 403, { error: 'forbidden' });
+      const doc = updateDoc(body.path, change.data);
       return sendJson(res, 200, { doc });
     } catch (e) {
       if (e.code === 'not-found') return sendJson(res, 404, { error: 'not-found' });
@@ -194,6 +213,7 @@ export async function handleApi(req, res, url) {
   if (pathname === '/api/fs/add' && method === 'POST') {
     if (needsLogin()) return true;
     const body = await readJson(req);
+    if (normalizePath(body.collection) === 'users') return sendJson(res, 403, {error:'forbidden'});
     const doc = addDoc(body.collection, body.data || {});
     return sendJson(res, 200, { doc });
   }
@@ -201,6 +221,7 @@ export async function handleApi(req, res, url) {
   if (pathname === '/api/fs/delete' && method === 'POST') {
     if (needsLogin()) return true;
     const body = await readJson(req);
+    if (/^users\/[^/]+$/.test(normalizePath(body.path))) return sendJson(res, 403, {error:'forbidden'});
     deleteDoc(body.path);
     return sendJson(res, 200, { ok: true });
   }

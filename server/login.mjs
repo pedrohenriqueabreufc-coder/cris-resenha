@@ -2,9 +2,7 @@
  * Página de login do self-host (/__cris/login) + OAuth opcional do Google.
  */
 import { config } from './config.mjs';
-import { sendText, readJson, sendJson, baseUrl, setCookie, parseCookies } from './http-util.mjs';
-import { createSession, upsertAccount, findAccountByEmail, getAccount } from './store.mjs';
-import { createIdToken, createRefreshToken } from './tokens.mjs';
+import { sendText } from './http-util.mjs';
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -56,193 +54,44 @@ function page({ title, body, script = '' }) {
 </html>`;
 }
 
+export function safeReturn(value) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') ||
+      /[\\\r\n]/.test(value)) return '/';
+  try { const parsed = new URL(value, 'https://example.invalid'); return parsed.origin === 'https://example.invalid' ? parsed.pathname + parsed.search + parsed.hash : '/'; }
+  catch { return '/'; }
+}
+
 export function renderLoginPage(req, res, url) {
-  const google = !!config.googleClientId;
   const body = `
   <h1>C.R.I.S. — Entrar</h1>
-  <p class="sub">Servidor local (self-host) · sem Firebase</p>
-  <div id="accounts-box" style="display:none">
-    <div class="divider" style="margin-top:0">Contas neste servidor</div>
-    <input id="acc-search" type="search" placeholder="Buscar conta por nome, e-mail ou uid" autocomplete="off">
-    <div class="accounts" id="accounts"></div>
-    <div class="account-count" id="acc-count"></div>
-  </div>
-  ${google ? `<button class="ghost" id="google">Entrar com Google</button><div class="divider">ou</div>` : ''}
+  <p class="sub">Servidor privado · CRIS Resenha</p>
   <form id="form">
     <label for="email">E-mail</label>
-    <input id="email" type="email" autocomplete="email" required placeholder="agente@ordem.com">
-    <label for="name">Nome do agente</label>
-    <input id="name" type="text" maxlength="60" placeholder="Opcional">
-    <button class="primary" type="submit">Entrar / Criar conta</button>
+    <input id="email" type="email" autocomplete="username" required>
+    <label for="password">Senha</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="primary" type="submit" id="submit">Entrar</button>
   </form>
-  <div class="error" id="error"></div>`;
-
+  <p class="sub" style="margin-top:16px">Solicite sua conta ao administrador do grupo.</p>
+  <div class="error" id="error" role="status"></div>`;
+  const target = JSON.stringify(safeReturn(url.searchParams.get('return'))).replace(/</g, '\\u003c');
   const script = `
+  history.replaceState(null, '', '/__cris/login?return=' + encodeURIComponent(${target}));
+  var form = document.getElementById('form');
   var errorEl = document.getElementById('error');
-  function showError(msg) { errorEl.textContent = msg || ''; }
-
-  function done(data) {
-    return CrisLogin.writeSession(data.user, data.tokens).then(function () {
-      errorEl.className = 'ok';
-      errorEl.textContent = 'Entrando...';
-      CrisLogin.finish();
-    });
-  }
-
-  var box = document.getElementById('accounts-box');
-  var list = document.getElementById('accounts');
-  var countEl = document.getElementById('acc-count');
-  var searchEl = document.getElementById('acc-search');
-  var debounceTimer = null;
-
-  function renderAccounts(data, q) {
-    if (!data.accounts || !data.accounts.length) {
-      if (!q) { box.style.display = 'none'; return; }
-      list.innerHTML = '';
-      countEl.textContent = 'Nenhuma conta encontrada.';
-      return;
-    }
-    box.style.display = '';
-    var html = '';
-    data.accounts.forEach(function (a) {
-      var initial = (a.displayName || a.email || '?').trim().charAt(0).toUpperCase();
-      html += '<button class="account" data-uid="' + a.uid + '">' +
-        '<span class="avatar">' + initial + '</span>' +
-        '<span><b>' + escapeHtml(a.displayName || a.email || a.uid) + '</b><small>' + escapeHtml(a.email || '') + '</small></span></button>';
-    });
-    list.innerHTML = html;
-    var shown = data.accounts.length;
-    var total = data.total != null ? data.total : shown;
-    countEl.textContent = total > shown
-      ? 'Mostrando ' + shown + ' de ' + total + ' — refine a busca para ver outras'
-      : (total > 1 ? total + ' contas' : '');
-    list.querySelectorAll('.account').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        showError('');
-        CrisLogin.login({ uid: btn.getAttribute('data-uid') }).then(done).catch(function (e) { showError(e.message); });
-      });
-    });
-  }
-
-  function escapeHtml(s) {
-    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-    });
-  }
-
-  function loadAccounts(q) {
-    fetch('/api/auth/accounts' + (q ? '?q=' + encodeURIComponent(q) : ''))
-      .then(function (r) { return r.json(); })
-      .then(function (data) { renderAccounts(data, q); })
-      .catch(function () {});
-  }
-
-  loadAccounts('');
-
-  searchEl.addEventListener('input', function () {
-    clearTimeout(debounceTimer);
-    var q = searchEl.value.trim();
-    debounceTimer = setTimeout(function () { loadAccounts(q); }, 250);
-  });
-
-  var googleBtn = document.getElementById('google');
-  if (googleBtn) googleBtn.addEventListener('click', function () {
-    location.href = '/api/auth/google/start?return=' + encodeURIComponent(new URLSearchParams(location.search).get('return') || '/');
-  });
-
-  document.getElementById('form').addEventListener('submit', function (ev) {
+  var button = document.getElementById('submit');
+  form.addEventListener('submit', function (ev) {
     ev.preventDefault();
-    showError('');
-    var email = document.getElementById('email').value.trim();
-    var name = document.getElementById('name').value.trim();
-    CrisLogin.login({ email: email, displayName: name }).then(done).catch(function (e) {
-      showError(e.message === 'registration-closed' ? 'Cadastro fechado neste servidor.' : 'Não foi possível entrar: ' + e.message);
-    });
-  });`;
-
-  sendText(res, 200, page({ title: 'Entrar — C.R.I.S.', body, script }), 'text/html; charset=utf-8');
-}
-
-/* ------------------------------- OAuth Google ------------------------------- */
-
-export function oauthStart(req, res, url) {
-  if (!config.googleClientId) return sendText(res, 404, 'Google OAuth não configurado');
-  const returnTo = url.searchParams.get('return') || '/';
-  const redirectUri = `${baseUrl(req)}/api/auth/google/callback`;
-  const state = Buffer.from(JSON.stringify({ returnTo, t: Date.now() })).toString('base64url');
-  const p = new URLSearchParams({
-    client_id: config.googleClientId,
-    redirect_uri: redirectUri,
-    response_type: 'code',
-    scope: 'openid email profile',
-    state,
-    prompt: 'select_account',
-  });
-  res.writeHead(302, { Location: `https://accounts.google.com/o/oauth2/v2/auth?${p.toString()}` });
-  res.end();
-}
-
-export async function oauthCallback(req, res, url) {
-  if (!config.googleClientId || !config.googleClientSecret) return sendText(res, 404, 'Google OAuth não configurado');
-  const code = url.searchParams.get('code');
-  if (!code) return sendText(res, 400, 'código ausente');
-  const redirectUri = `${baseUrl(req)}/api/auth/google/callback`;
-
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      code,
-      client_id: config.googleClientId,
-      client_secret: config.googleClientSecret,
-      redirect_uri: redirectUri,
-      grant_type: 'authorization_code',
-    }),
-  });
-  if (!tokenRes.ok) return sendText(res, 502, 'falha ao obter token do Google: ' + await tokenRes.text());
-  const tokenJson = await tokenRes.json();
-
-  const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-    headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-  });
-  if (!userRes.ok) return sendText(res, 502, 'falha ao obter dados do usuário');
-  const gu = await userRes.json();
-
-  let account = findAccountByEmail(gu.email);
-  if (!account) {
-    account = upsertAccount({ uid: gu.sub, email: gu.email, displayName: gu.name || gu.email, photoURL: gu.picture, provider: 'google' });
-  } else {
-    account = upsertAccount({ uid: account.uid, email: gu.email, displayName: gu.name || account.displayName, photoURL: gu.picture, provider: 'google' });
-  }
-
-  const session = createSession(account.uid);
-  setCookie(res, config.cookieName, session);
-
-  const tokens = {
-    idToken: createIdToken(account),
-    refreshToken: createRefreshToken(account.uid),
-    expiresIn: config.tokenTtlSeconds,
-    expirationTime: Date.now() + config.tokenTtlSeconds * 1000,
-  };
-
-  // garante users/<uid>
-  try {
-    const { getDoc, setDoc } = await import('./store.mjs');
-    if (!getDoc(`users/${account.uid}`)) {
-      setDoc(`users/${account.uid}`, {
-        uid: account.uid, name: account.displayName, email: account.email, pictureURL: account.photoURL || '',
-        pictureFullPath: '', tier: 0, campaignsId: [], notifications: [], createdAt: Date.now(),
+    button.disabled = true;
+    errorEl.textContent = '';
+    CrisLogin.login({ email: document.getElementById('email').value.trim(), password: document.getElementById('password').value })
+      .then(function (data) { return CrisLogin.writeSession(data.user, data.tokens); })
+      .then(function () { document.getElementById('password').value = ''; CrisLogin.finish(); })
+      .catch(function (e) {
+        errorEl.textContent = e.message === 'too-many-attempts' ? 'Muitas tentativas. Aguarde alguns minutos.' :
+         e.message === 'invalid-credentials' ? 'E-mail ou senha incorretos.' : 'Não foi possível entrar. Tente novamente.';
+        button.disabled = false;
       });
-    }
-  } catch { /* ignora */ }
-
-  const body = `
-  <h1>Entrando com Google...</h1>
-  <p class="sub">${esc(account.email)}</p>`;
-  const script = `
-  var data = ${JSON.stringify({ user: account, tokens })};
-  CrisLogin.writeSession(data.user, data.tokens).then(function () {
-    CrisLogin.finish();
   });`;
   sendText(res, 200, page({ title: 'Entrar — C.R.I.S.', body, script }), 'text/html; charset=utf-8');
 }

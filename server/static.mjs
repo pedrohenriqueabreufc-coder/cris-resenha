@@ -34,7 +34,7 @@ function resolveSafe(urlPath) {
   let rel = decodeURIComponent(urlPath.split('?')[0]);
   rel = rel.replace(/\\/g, '/').replace(/^\/+/, '');
   const abs = path.normalize(path.join(PUBLIC, rel));
-  if (!abs.startsWith(PUBLIC)) return null;
+  if (abs !== PUBLIC && !abs.startsWith(PUBLIC + path.sep)) return null;
   return { abs, rel };
 }
 
