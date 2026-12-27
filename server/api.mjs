@@ -56,25 +56,40 @@ function tokensFor(account) {
   };
 }
 
-/** Garante que existe o documento users/<uid> que o app espera. */
+/** Mantém o perfil no formato esperado pelo frontend self-host fornecido.
+ * O roteador original inicializa tier=7 e donationAmount=0 em toda entrada
+ * em rota protegida. tier é uma flag da interface local, não uma autorização
+ * do backend. A autenticação continua dependendo da senha e ALLOWED_EMAILS.
+ */
 function ensureUserDoc(account) {
-  const existing = getDoc(`users/${account.uid}`);
+  const path = `users/${account.uid}`;
+  const existing = getDoc(path);
   if (!existing) {
-    setDoc(`users/${account.uid}`, {
+    setDoc(path, {
       uid: account.uid,
       name: account.displayName || account.email || 'Agente',
       email: account.email || '',
       pictureURL: account.photoURL || '',
       pictureFullPath: '',
-      tier: config.adminEmails.includes((account.email || '').toLowerCase()) ? 7 : 0,
+      publicProfile: false,
+      tier: 7,
+      donationAmount: 0,
       campaignsId: [],
       notifications: [],
       createdAt: Date.now(),
     });
-  } else if (account.email && config.adminEmails.includes(account.email.toLowerCase())) {
-    if ((existing.data.tier || 0) < 7) updateDoc(`users/${account.uid}`, { tier: 7 });
+  } else {
+    // Corrige também os perfis já criados na primeira versão, sem alterar
+    // fichas, campanhas, notificações ou as preferências do jogador.
+    const changes = {};
+    if (existing.data.tier !== 7) changes.tier = 7;
+    if (existing.data.donationAmount === undefined) changes.donationAmount = 0;
+    if (existing.data.pictureURL === undefined) changes.pictureURL = '';
+    if (existing.data.pictureFullPath === undefined) changes.pictureFullPath = '';
+    if (existing.data.publicProfile === undefined) changes.publicProfile = false;
+    if (Object.keys(changes).length) updateDoc(path, changes);
   }
-  return getDoc(`users/${account.uid}`);
+  return getDoc(path);
 }
 
 // Protege a identidade dos perfis, sem bloquear as operações colaborativas
@@ -171,7 +186,12 @@ export async function handleApi(req, res, url) {
   if (pathname === '/api/fs/get' && method === 'POST') {
     if (needsLogin()) return true;
     const body = await readJson(req);
-    const doc = getDoc(body.path);
+    const path = normalizePath(body.path);
+    // Corrige o perfil de uma sessão ainda ativa, antes da verificação do
+    // roteador da SPA. Não modifica o perfil de outro jogador.
+    const doc = path === `users/${uid}`
+      ? ensureUserDoc(currentAccount(req))
+      : getDoc(path);
     return sendJson(res, 200, { doc });
   }
 
